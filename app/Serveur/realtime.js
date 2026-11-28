@@ -7,6 +7,22 @@ import * as presence from "./presence.js";
 // initialise le serveur socket.io mais reste null tant que pas appellé
 let io = null
 
+// compte le nombre de spectateurs (sockets avec le rôle "spectator") dans une salle
+function countSpectators(room) {
+    const ids = io.sockets.adapter.rooms.get(room)
+    if (!ids) return 0
+    let count = 0
+    for (const id of ids) {
+        if (io.sockets.sockets.get(id)?.data.role === "spectator") count++
+    }
+    return count
+}
+
+// envoie le nombre de spectateurs à tous ceux dans la salle (joueurs et spectateurs)
+function broadcastSpectators(room) {
+    io.to(room).emit("game:spectators", { count: countSpectators(room) })
+}
+
 // fonction qui vient ajouter socket.io au serveur express
 export function attachRealtime(server) {
     io = new Server(server, {
@@ -56,7 +72,16 @@ export function attachRealtime(server) {
                 const couleur = getColor(game, userId)
                 const role = couleur ?? "spectator"
                 // rejoin la partie si tout est ok et retourne le ack
-                socket.join(`game:${game.id}`)
+                const room = `game:${game.id}`
+                // si le socket était déjà dans une autre partie, on la quitte
+                if (socket.data.room && socket.data.room !== room) {
+                    const oldRoom = socket.data.room
+                    socket.leave(oldRoom)
+                    broadcastSpectators(oldRoom)
+                }
+                socket.data.room = room
+                socket.data.role = role
+                socket.join(room)
 
                 // on marque le joueur présent (les spectateurs ne comptent pas)
                 let opponent = null
@@ -71,8 +96,11 @@ export function attachRealtime(server) {
                     }
                 }
                 ack({
-                    ok: true, role, state: toState(game, userId), opponent
+                    ok: true, role, state: toState(game, userId), opponent,
+                    spectators: countSpectators(room)
                 })
+                // avertit tout le monde dans la partie du nouveau nombre de spectateurs
+                broadcastSpectators(room)
             }
             catch (error) {
                 console.error("Erreur pendant game:join", error)
@@ -103,6 +131,14 @@ export function attachRealtime(server) {
                 if (presence.removeSocket(gameId, userId, socket.id)) {
                     handlePlayerLeft(gameId, code, userId)
                 }
+            }
+        })
+
+        // quand un spectateur quitte (fermeture d'onglet, retour à l'accueil...), on met à jour le compteur
+        // au moment de "disconnect", le socket a déjà quitté ses salles
+        socket.on("disconnect", () => {
+            if (socket.data.room && socket.data.role === "spectator") {
+                broadcastSpectators(socket.data.room)
             }
         })
     })
