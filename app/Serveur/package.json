@@ -8,7 +8,7 @@
   "main": "app.js",
   "scripts": {
     "start": "node app.js",
-    "test": "node --test"
+    "test": "node --test --experimental-test-module-mocks --disable-warning=ExperimentalWarning"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
