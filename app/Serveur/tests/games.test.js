@@ -44,7 +44,7 @@ mock.module(serverModule("repository/repository.js"), { namedExports: { ...repo,
 // faux socket.io : on vérifie seulement ce qui est envoyé à la salle de la partie
 const emit = mock.fn()
 const io = { to: mock.fn(() => ({ emit })) }
-mock.module(serverModule("realtime.js"), { namedExports: { getIO: () => io } })
+mock.module(serverModule("realtime.js"), { namedExports: { getIO: () => io, watchGame: () => {} } })
 
 const { default: gamesRouter } = await import("../routes/games.js")
 
