@@ -1,23 +1,34 @@
+// Requêtes SQL liées aux parties.
+// Dans les requêtes, $1, $2... sont remplacés de façon sécuritaire par les valeurs du tableau.
+
 import { pool } from "./db.js"
 import { calculateGameRatings } from "./elo.js"
 
+// ---------- Cotes Elo ----------
 // Met à jour users.elo des deux joueurs à la fin d'une partie; winnerId null = nulle.
 // db peut être le pool ou un client de transaction.
 async function updateEloForGame(db, player1Id, player2Id, winnerId) {
+    // for update : bloque les deux joueurs pendant le calcul (dans une transaction)
     const { rows } = await db.query(
         "select id, elo from users where id = any($1) order by id for update",
         [[player1Id, player2Id]]
     )
+    // on retrouve chaque joueur, car la requête les trie par id
     const player1 = rows.find((u) => Number(u.id) === Number(player1Id))
     const player2 = rows.find((u) => Number(u.id) === Number(player2Id))
+    // s'il manque un joueur, on ne change aucune cote
     if (!player1 || !player2) return
+    // le calcul des nouvelles cotes est dans elo.js
     const { elo1, elo2 } = calculateGameRatings(player1, player2, winnerId)
+    // enregistre les deux nouvelles cotes
     await db.query("update users set elo = $1 where id = $2", [elo1, player1.id])
     await db.query("update users set elo = $1 where id = $2", [elo2, player2.id])
 }
 
+// ---------- Création et consultation ----------
 // logique pour créer une nouvelle partie
 export async function createGame(code, creatorId) {
+    // une seule requête crée la partie (game) et son plateau (game_details)
     const { rows } = await pool.query(`with g as (
             insert into game (creator_id, code) values ($2, $1) returning id
         )
@@ -25,6 +36,7 @@ export async function createGame(code, creatorId) {
     return rows[0]
 }
 
+// recherche simple dans la table game, sans les détails
 // check si la game avec un code X existe, sinon retourne undefined
 export async function findGameByCode(code) {
     const { rows } = await pool.query('select * from game where code = $1', [code])
@@ -32,6 +44,7 @@ export async function findGameByCode(code) {
 }
 
 // infos du salon d'attente : game + pseudos des deux joueurs
+// left join : le salon s'affiche même sans deuxième joueur
 export async function getLobbyInfo(code) {
     const { rows } = await pool.query(`select g.id, g.code, g.creator_id, g.joiner_id, g.state,
             creator.username as creator_username,
@@ -44,12 +57,11 @@ export async function getLobbyInfo(code) {
 }
 
 // retourne la game avec ses détails et le dernier résultat enregistré, à partir du code
+// left join lateral : ajoute seulement la plus récente entrée de l'historique
 export async function getDetailsGameByCode(code) {
     const { rows } = await pool.query(`select g.id, g.code, g.creator_id, g.joiner_id, g.state,
             d.pgn, d.fen, d.move_count, d.result,
             cu.username as creator_username, ju.username as joiner_username,
-            extract(epoch from now() - g.creator_last_seen) as creator_idle,
-            extract(epoch from now() - g.joiner_last_seen) as joiner_idle,
             h.winner_id as last_winner_id, h.ended_by as last_ended_by
         from game g
         join game_details d on d.game_id = g.id
@@ -66,7 +78,10 @@ export async function getDetailsGameByCode(code) {
     return rows[0]
 }
 
+// ---------- Déroulement de la partie ----------
+
 // sauvegarde le pgn, le fen et le résultat après un coup, et incrémente move_count
+// move_count sert aussi de numéro de version pour le client
 export async function saveMove(game_id, pgn, fen, result) {
     await pool.query(`update game_details
         set pgn = $2, fen = $3, result = $4, move_count = move_count + 1
@@ -78,6 +93,8 @@ export async function setGameState(game_id, state) {
     await pool.query('update game set state = $2 where id = $1', [game_id, state])
 }
 
+// démarre la partie : seul le créateur peut le faire, avec un adversaire, à partir du salon
+// retourne undefined si une de ces conditions n'est pas respectée
 export async function startGame(code, creatorId) {
     const { rows } = await pool.query(
         `update game
@@ -89,53 +106,46 @@ export async function startGame(code, creatorId) {
          returning id, creator_id, joiner_id, code, state`,
         [code, creatorId]
     )
-    // les deux joueurs sont considérés présents au démarrage
-    if (rows[0]) {
-        await pool.query(
-            "update game set creator_last_seen = now(), joiner_last_seen = now() where id = $1",
-            [rows[0].id]
-        )
-    }
     return rows[0]
 }
 
-// Durée (secondes) pendant laquelle un joueur peut revenir dans sa partie
-export const RECONNECT_WINDOW_SECONDS = 60
-
-// Marque le joueur comme présent (appelé à chaque poll d'une partie en cours)
-export async function touchPlayer(gameId, playerId) {
-    await pool.query(
-        `update game
-         set creator_last_seen = case when creator_id = $2 then now() else creator_last_seen end,
-             joiner_last_seen  = case when joiner_id  = $2 then now() else joiner_last_seen end
-         where id = $1 and state = 'en cours' and (creator_id = $2 or joiner_id = $2)`,
-        [gameId, playerId]
-    )
-}
-
-// Partie en cours que le joueur peut rejoindre: sa dernière activité date de moins de 60 secondes
+// ---------- Déconnexion et reconnexion ----------
+// Partie en cours que le joueur peut reprendre : après 60 s d'absence, elle n'est plus « en cours »
+// utilisée par l'événement socket game:active
 export async function findActiveGame(playerId) {
+    // le joueur peut être le créateur ou le deuxième joueur;
+    // s'il y a plusieurs parties, on prend la plus récente
     const { rows } = await pool.query(
         `select id, code, creator_id, joiner_id, state
          from game
-         where state = 'en cours'
-           and (
-             (creator_id = $1 and coalesce(creator_last_seen, now()) > now() - make_interval(secs => $2))
-             or
-             (joiner_id = $1 and coalesce(joiner_last_seen, now()) > now() - make_interval(secs => $2))
-           )
+         where state = 'en cours' and (creator_id = $1 or joiner_id = $1)
          order by id desc
          limit 1`,
-        [playerId, RECONNECT_WINDOW_SECONDS]
+        [playerId]
     )
     return rows[0]
 }
 
+// toutes les parties en cours, pour relancer les comptes à rebours au démarrage
+// les comptes à rebours sont en mémoire : ils sont perdus si le serveur redémarre
+export async function findOngoingGames() {
+    const { rows } = await pool.query(
+        "select id, code, creator_id, joiner_id from game where state = 'en cours'"
+    )
+    return rows
+}
+
+// ---------- Fin de partie et historique ----------
+
+// abandon : par le bouton, ou après une déconnexion de plus de 60 s
+// retourne { game, message } si réussi, sinon { error, status }
 export async function forfeitGame(code, playerId) {
+    // une seule connexion pour toute la transaction : tout réussit, ou rien ne change
     const client = await pool.connect()
 
     try {
         await client.query("begin")
+        // for update : empêche de terminer la même partie deux fois en même temps
         const { rows } = await client.query(
             `select id, creator_id, joiner_id, state
              from game
@@ -145,18 +155,23 @@ export async function forfeitGame(code, playerId) {
         )
         const game = rows[0]
 
+        // code inconnu
         if (!game) {
             await client.query("rollback")
             return { error: "Partie introuvable", status: 404 }
         }
 
+        // les deux joueurs de la partie
         const players = [Number(game.creator_id), Number(game.joiner_id)]
+        // refus si la partie n'est pas en cours ou si la personne n'y joue pas
         if (game.state !== "en cours" || !players.includes(Number(playerId))) {
             await client.query("rollback")
             return { error: "Vous ne pouvez pas abandonner cette partie", status: 409 }
         }
 
+        // le gagnant est l'autre joueur
         const winnerId = players.find((id) => id !== Number(playerId))
+        // ajoute l'abandon à l'historique
         const { rows: historyRows } = await client.query(
             `insert into history_games
                 (game_id, player1_id, player2_id, winner_id, result, ended_by)
@@ -164,44 +179,27 @@ export async function forfeitGame(code, playerId) {
              returning id, game_id, player1_id, player2_id, winner_id, result, ended_by, created_at`,
             [game.id, game.creator_id, game.joiner_id, winnerId]
         )
+        // ferme la partie, puis met à jour les cotes
         await client.query("update game set state = 'finished' where id = $1", [game.id])
         await updateEloForGame(client, game.creator_id, game.joiner_id, winnerId)
+        // confirme tous les changements
         await client.query("commit")
 
         return {
             game: historyRows[0],
             message: "La partie a été enregistrée comme un abandon."
         }
+    // en cas d'erreur, on annule tout
     } catch (error) {
         await client.query("rollback")
         throw error
+    // la connexion est toujours libérée
     } finally {
         client.release()
     }
 }
 
-// Termine par abandon les parties en cours dont un joueur est absent depuis plus de 60 secondes.
-// Si les deux sont absents, celui parti en premier perd. Retourne les codes des parties terminées.
-export async function forfeitAbandonedGames() {
-    const { rows } = await pool.query(
-        `select code,
-                case when coalesce(creator_last_seen, now()) <= coalesce(joiner_last_seen, now())
-                     then creator_id else joiner_id end as loser_id
-         from game
-         where state = 'en cours'
-           and (creator_last_seen < now() - make_interval(secs => $1)
-                or joiner_last_seen < now() - make_interval(secs => $1))`,
-        [RECONNECT_WINDOW_SECONDS]
-    )
-    const ended = []
-    for (const { code, loser_id } of rows) {
-        // forfeitGame reverrouille la partie: sans effet si elle vient de se terminer
-        const result = await forfeitGame(code, loser_id)
-        if (!result.error) ended.push(code)
-    }
-    return ended
-}
-
+// ajoute un résultat à l'historique (mat, nulle, etc.)
 export async function createGameResult(result, endedBy, winnerId = null, player1Id = null, player2Id = null, gameId = null) {
     const { rows } = await pool.query(
         `insert into history_games (winner_id, result, ended_by, player1_id, player2_id, game_id)
@@ -209,13 +207,19 @@ export async function createGameResult(result, endedBy, winnerId = null, player1
          returning id, game_id, result, ended_by, player1_id, player2_id, created_at`,
         [winnerId, result, endedBy, player1Id, player2Id, gameId]
     )
+    // les cotes changent seulement si les deux joueurs sont connus
     if (player1Id != null && player2Id != null) {
         await updateEloForGame(pool, player1Id, player2Id, winnerId)
     }
     return rows[0]
 }
 
+// historique d'un joueur, de la partie la plus récente à la plus ancienne
 export async function findHistoryGames(playerId) {
+    // la requête ajoute :
+    // - player_game_number : numéro de la partie pour ce joueur (1 = la plus ancienne)
+    // - player_outcome : Victoire, Défaite ou Nulle du point de vue du joueur
+    // - les noms des deux joueurs
     const { rows } = await pool.query(
     `select history_games.*,
         row_number() over (order by history_games.created_at asc, history_games.id asc) as player_game_number,
@@ -241,6 +245,8 @@ export async function findHistoryGames(playerId) {
 }
 
 
+// ---------- Rejoindre une partie ----------
+// retourne { game } si réussi, sinon { error, status }
 export async function joinGame(code, playerId) {
     // Une connexion réservée permet de verrouiller et modifier la ligne dans une seule transaction.
     const client = await pool.connect()
@@ -293,10 +299,13 @@ export async function joinGame(code, playerId) {
     }
 }
 
+// ---------- Autres ----------
+// change l'état d'une partie; même rôle que setGameState, avec les paramètres inversés
 export async function changeGameState(newState, gameId) {
     await pool.query('update game set state = $1 where id = $2', [newState, gameId])
 }
 
+// parties en direct affichées sur l'accueil (ni en salon, ni terminées)
 export async function getAllGames() {
     // les JOIN doivent venir avant le WHERE
     const { rows } = await pool.query(`

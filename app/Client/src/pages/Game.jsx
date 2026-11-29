@@ -14,10 +14,9 @@ export default function Game() {
     const [gameResult, setGameResult] = useState(null)
     const [savingResult, setSavingResult] = useState(false)
     const [error, setError] = useState("")
-    const [opponent, setOpponent] = useState(null) // { name, online, secondsLeft }
+    const [opponent, setOpponent] = useState(null) // statut de l'adversaire : { name, online, secondsLeft }
     const versionRef = useRef(null)  // dernière version reçue du serveur
     const pendingRef = useRef(false) // true pendant qu'un coup est envoyé
-    const socketRef = useRef(null)
 
     // récupère le game state du serveur et update le game state de l'utilisateur
     const applyServerState = useCallback((nextState) => {
@@ -55,7 +54,6 @@ export default function Game() {
                 }
                 // si socket.io tjrs actif, update le game state
                 if (active) {
-                    setOpponent(data.opponent ?? null)
                     applyServerState(data)
                 }
             } catch (error) {
@@ -72,7 +70,6 @@ export default function Game() {
             auth: token ? { token } : {},
             autoConnect: false
         })
-        socketRef.current = socket
 
         // événement websocket
         socket.on("connect", () => {
@@ -86,6 +83,8 @@ export default function Game() {
                 }
 
                 setError("")
+                // statut de l'adversaire au moment où on arrive
+                setOpponent(response.opponent ?? null)
                 applyServerState(response.state)
             })
         })
@@ -97,6 +96,16 @@ export default function Game() {
             applyServerState(nextState)
         })
 
+        // l'adversaire s'est déconnecté ou est revenu
+        socket.on("game:opponent", (nextOpponent) => {
+            if (active) setOpponent(nextOpponent)
+        })
+
+        // notre propre connexion est coupée : on cache le statut, qui n'est plus à jour
+        socket.on("disconnect", () => {
+            if (active) setOpponent(null)
+        })
+
         // si erreurs
         socket.on("connect_error", (error) => {
             if (active) {
@@ -106,34 +115,15 @@ export default function Game() {
 
         socket.connect()
 
+        // quitter la page ferme le socket : le serveur voit alors le joueur comme déconnecté
         return () => {
             active = false
             socket.disconnect()
         }
     }, [code, token, applyServerState])
 
-    // signal de présence aux 2 s (joueurs seulement); la réponse donne le statut de l'adversaire
-    const sendsPresence = Boolean(state?.color) && state?.state === "en cours"
-    useEffect(() => {
-        if (!sendsPresence) return
-        let active = true
-        function ping() {
-            const socket = socketRef.current
-            // hors ligne, on n'empile pas les signaux
-            if (!socket?.connected) return
-            socket.emit("game:presence", { code }, (response) => {
-                if (active && response?.ok) setOpponent(response.opponent)
-            })
-        }
-        ping()
-        const timer = setInterval(ping, 2000)
-        return () => {
-            active = false
-            clearInterval(timer)
-        }
-    }, [code, sendsPresence])
-
-    // compte à rebours affiché chaque seconde; le signal de présence le resynchronise avec le serveur
+    // fait descendre le compte à rebours à l'écran
+    // (c'est le serveur qui décide de la fin de la partie)
     const opponentOffline = opponent && !opponent.online
     useEffect(() => {
         if (!opponentOffline) return
@@ -311,6 +301,7 @@ export default function Game() {
                             <h1 className="title is-2">Partie en cours</h1>
                             <p className="subtitle is-5">La partie {code} est prête.</p>
                         </div>
+                        {/* adversaire en ligne, ou hors ligne avec le temps qu'il lui reste */}
                         {opponent && state.state === "en cours" && (
                             <p
                                 className={`is-size-5 mb-3 ${opponent.online ? "" : "has-text-grey-light"}`}

@@ -1,7 +1,8 @@
 import { Server } from "socket.io"
 import * as repository from './repository/repository.js'
 import jwt from "jsonwebtoken"
-import { getColor, toState, getOpponentStatus } from "./utils/gameState.js";
+import { getColor, toState } from "./utils/gameState.js";
+import * as presence from "./presence.js";
 
 // initialise le serveur socket.io mais reste null tant que pas appellé
 let io = null
@@ -9,7 +10,10 @@ let io = null
 // fonction qui vient ajouter socket.io au serveur express
 export function attachRealtime(server) {
     io = new Server(server, {
-        cors: { origin: process.env.CLIENT_URL || "http://localhost:5173" }
+        cors: { origin: process.env.CLIENT_URL || "http://localhost:5173" },
+        // détecte une coupure réseau en 10 s au maximum (45 s par défaut)
+        pingInterval: 5000,
+        pingTimeout: 5000
     });
 
     // middleware pour vérifier le token du joueur
@@ -34,6 +38,8 @@ export function attachRealtime(server) {
     io.on("connection", (socket) => {
         const userId = socket.data.user?.id ?? null
         console.log(`utilisateur ${userId ?? "invité"} connecté`)
+        // parties où ce socket est un joueur (pas un spectateur) : gameId -> code
+        socket.data.playing = new Map()
         socket.on("game:join", async ({ code }, ack) => {
             if (typeof ack !== "function") return
             try {
@@ -51,8 +57,21 @@ export function attachRealtime(server) {
                 const role = couleur ?? "spectator"
                 // rejoin la partie si tout est ok et retourne le ack
                 socket.join(`game:${game.id}`)
+
+                // on marque le joueur présent (les spectateurs ne comptent pas)
+                let opponent = null
+                if (couleur && game.state !== "finished" && socket.connected) {
+                    presence.addSocket(game.id, userId, socket.id)
+                    socket.data.playing.set(game.id, code)
+                    if (game.state === "en cours") {
+                        // si l'adversaire est absent, son compte à rebours doit tourner
+                        watchGame(game)
+                        opponent = opponentStatus(game, userId)
+                        notifyOpponent(game, userId)
+                    }
+                }
                 ack({
-                    ok: true, role, state: toState(game, userId)
+                    ok: true, role, state: toState(game, userId), opponent
                 })
             }
             catch (error) {
@@ -63,21 +82,27 @@ export function attachRealtime(server) {
             }
         })
 
-        // signal de présence d'un joueur : remplace l'ancien polling
-        socket.on("game:presence", async ({ code }, ack) => {
+        // reconnexion : l'accueil demande si le joueur a une partie à reprendre
+        socket.on("game:active", async (ack) => {
             if (typeof ack !== "function") return
             if (userId === null) return ack({ ok: false })
             try {
-                const game = await repository.getDetailsGameByCode(code)
-                if (!game || game.state !== "en cours" || !getColor(game, userId)) {
-                    return ack({ ok: false })
-                }
-                await repository.touchPlayer(game.id, userId)
-                ack({ ok: true, opponent: getOpponentStatus(game, userId) })
+                const game = await repository.findActiveGame(userId)
+                ack({ ok: true, game: game ?? null })
             }
             catch (error) {
-                console.error("Erreur pendant game:presence", error)
+                console.error("Erreur pendant game:active", error)
                 ack({ ok: false })
+            }
+        })
+
+        // déconnexion : onglet fermé, page quittée ou réseau coupé
+        socket.on("disconnect", () => {
+            for (const [gameId, code] of socket.data.playing) {
+                // vrai seulement si le joueur n'a plus aucun onglet sur la partie
+                if (presence.removeSocket(gameId, userId, socket.id)) {
+                    handlePlayerLeft(gameId, code, userId)
+                }
             }
         })
     })
@@ -85,10 +110,79 @@ export function attachRealtime(server) {
     return io;
 }
 
-// envoie l'état d'une partie à tous ceux qui la suivent
-export async function broadcastGameState(code) {
+// statut de l'adversaire de userId
+function opponentStatus(game, userId) {
+    const isCreator = Number(game.creator_id) === Number(userId)
+    const opponentId = isCreator ? game.joiner_id : game.creator_id
+    return {
+        name: (isCreator ? game.joiner_username : game.creator_username) ?? null,
+        ...presence.getStatus(game.id, opponentId)
+    }
+}
+
+// prévient l'adversaire (et seulement lui) que le statut de userId a changé
+function notifyOpponent(game, userId) {
+    const isCreator = Number(game.creator_id) === Number(userId)
+    const opponentId = isCreator ? game.joiner_id : game.creator_id
+    const sockets = presence.getSockets(game.id, opponentId)
+    if (sockets.length) {
+        io.to(sockets).emit("game:opponent", opponentStatus(game, opponentId))
+    }
+}
+
+// fin de partie par déconnexion : le joueur n'est pas revenu à temps
+async function forfeitByDisconnect(gameId, code, userId) {
+    try {
+        // sans effet si la partie vient de se terminer autrement
+        const result = await repository.forfeitGame(code, userId)
+        if (result.error) return
+        console.log(`Partie ${code} terminée par déconnexion`)
+        await broadcastGameState(code)
+    } catch (error) {
+        console.error("Erreur lors de la fin de partie par déconnexion", error)
+        // nouvel essai, par exemple si la base de données était indisponible
+        presence.startCountdown(gameId, userId, () => forfeitByDisconnect(gameId, code, userId), 5000)
+    }
+}
+
+// lance le compte à rebours de chaque joueur absent d'une partie en cours
+export function watchGame(game, delay) {
+    for (const playerId of [game.creator_id, game.joiner_id]) {
+        presence.startCountdown(game.id, playerId,
+            () => forfeitByDisconnect(game.id, game.code, playerId), delay)
+    }
+}
+
+// un joueur vient de partir : on lance son compte à rebours et on prévient l'adversaire
+async function handlePlayerLeft(gameId, code, userId) {
+    // lancé avant la requête : un retour immédiat l'annule sans conflit
+    presence.startCountdown(gameId, userId, () => forfeitByDisconnect(gameId, code, userId))
+    try {
+        const game = await repository.getDetailsGameByCode(code)
+        if (game?.state === "en cours") {
+            notifyOpponent(game, userId)
+        } else {
+            // quitter une partie qui n'est pas en cours n'a aucune conséquence
+            presence.cancelCountdown(gameId, userId)
+        }
+    } catch (error) {
+        console.error("Erreur après une déconnexion", error)
+    }
+}
+
+// au démarrage du serveur, relance les comptes à rebours (avec 15 s de plus)
+export async function resumeCountdowns() {
+    const games = await repository.findOngoingGames()
+    for (const game of games) {
+        watchGame(game, presence.RECONNECT_WINDOW_MS + 15_000)
+    }
+}
+
+// envoie la fin de partie par déconnexion à tous ceux qui la suivent
+async function broadcastGameState(code) {
     const game = await repository.getDetailsGameByCode(code)
     if (!game) return
+    if (game.state === "finished") presence.clearGame(game.id)
     const sharedState = toState(game, null)
     // chaque client garde sa propre couleur
     delete sharedState.color
