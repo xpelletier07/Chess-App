@@ -5,6 +5,7 @@ import chess from "chess.js";
 import pg from "pg";
 import apiRouter from "./routes/Router.js";
 import { forfeitAbandonedGames } from "./repository/repository.js";
+import attachRealtime, { broadcastGameState } from "./realtime.js";
 
 const DATABASE_URL = process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5432/chess_app";
 
@@ -39,12 +40,18 @@ setTimeout(() => {
     try {
       const ended = await forfeitAbandonedGames();
       if (ended.length) console.log("Parties terminées par déconnexion:", ended.join(", "));
+      // sans polling, il faut prévenir les clients de la fin de la partie
+      for (const code of ended) await broadcastGameState(code);
     } catch (error) {
       console.error("Erreur lors de la vérification des déconnexions", error);
     }
   }, 5000);
 }, 15000);
 
-app.listen(PORT, () => {
+// affecte le serveur à une variable pour socket.io
+const server = app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
+
+// attacher socket.io au serveur (/socket.io)
+attachRealtime(server)
