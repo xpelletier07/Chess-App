@@ -15,6 +15,7 @@ export default function Game() {
     const [savingResult, setSavingResult] = useState(false)
     const [error, setError] = useState("")
     const [opponent, setOpponent] = useState(null) // statut de l'adversaire : { name, online, secondsLeft }
+    const [spectatorCount, setSpectatorCount] = useState(0) // nombre de spectateurs actifs
     const versionRef = useRef(null)  // dernière version reçue du serveur
     const pendingRef = useRef(false) // true pendant qu'un coup est envoyé
 
@@ -86,7 +87,13 @@ export default function Game() {
                 // statut de l'adversaire au moment où on arrive
                 setOpponent(response.opponent ?? null)
                 applyServerState(response.state)
+                setSpectatorCount(response.spectators ?? 0)
             })
+        })
+
+        // recevoir le nombre de spectateurs quand quelqu'un arrive ou part
+        socket.on("game:spectators", ({ count }) => {
+            if (active) setSpectatorCount(count)
         })
 
         // recevoir le game state
@@ -300,6 +307,18 @@ export default function Game() {
                             )}
                             <h1 className="title is-2">Partie en cours</h1>
                             <p className="subtitle is-5">La partie {code} est prête.</p>
+                            {/* indicateur du nombre de spectateurs, visible par les joueurs et les spectateurs */}
+                            <span
+                                className="tag is-medium is-light"
+                                style={{ position: "absolute", right: 0, top: "50%", transform: "translateY(-50%)" }}
+                                title={`${spectatorCount} spectateur${spectatorCount > 1 ? "s" : ""} en train de regarder`}
+                                aria-label={`${spectatorCount} spectateur${spectatorCount > 1 ? "s" : ""}`}
+                            >
+                                <span className="icon-text">
+                                    <span className="icon"><i className="fas fa-eye" /></span>
+                                    <span>{spectatorCount}</span>
+                                </span>
+                            </span>
                         </div>
                         {/* adversaire en ligne, ou hors ligne avec le temps qu'il lui reste */}
                         {opponent && state.state === "en cours" && (
