@@ -17,6 +17,8 @@ export {
     findHistoryGames,
     createGameResult,
     getLobbyInfo,
+    findActiveGame,
+    findOngoingGames,
     getAllGames
 } from "./gameRepository.js"
 // Le classement et les résultats partagent le dépôt des données associées aux parties.

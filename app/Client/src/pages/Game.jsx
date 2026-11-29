@@ -14,6 +14,7 @@ export default function Game() {
     const [gameResult, setGameResult] = useState(null)
     const [savingResult, setSavingResult] = useState(false)
     const [error, setError] = useState("")
+    const [opponent, setOpponent] = useState(null) // statut de l'adversaire : { name, online, secondsLeft }
     const versionRef = useRef(null)  // dernière version reçue du serveur
     const pendingRef = useRef(false) // true pendant qu'un coup est envoyé
 
@@ -82,6 +83,8 @@ export default function Game() {
                 }
 
                 setError("")
+                // statut de l'adversaire au moment où on arrive
+                setOpponent(response.opponent ?? null)
                 applyServerState(response.state)
             })
         })
@@ -93,6 +96,16 @@ export default function Game() {
             applyServerState(nextState)
         })
 
+        // l'adversaire s'est déconnecté ou est revenu
+        socket.on("game:opponent", (nextOpponent) => {
+            if (active) setOpponent(nextOpponent)
+        })
+
+        // notre propre connexion est coupée : on cache le statut, qui n'est plus à jour
+        socket.on("disconnect", () => {
+            if (active) setOpponent(null)
+        })
+
         // si erreurs
         socket.on("connect_error", (error) => {
             if (active) {
@@ -102,11 +115,25 @@ export default function Game() {
 
         socket.connect()
 
+        // quitter la page ferme le socket : le serveur voit alors le joueur comme déconnecté
         return () => {
             active = false
             socket.disconnect()
         }
     }, [code, token, applyServerState])
+
+    // fait descendre le compte à rebours à l'écran
+    // (c'est le serveur qui décide de la fin de la partie)
+    const opponentOffline = opponent && !opponent.online
+    useEffect(() => {
+        if (!opponentOffline) return
+        const timer = setInterval(() => {
+            setOpponent((o) => o && !o.online
+                ? { ...o, secondsLeft: Math.max(0, o.secondsLeft - 1) }
+                : o)
+        }, 1000)
+        return () => clearInterval(timer)
+    }, [opponentOffline])
 
 
     /* 
@@ -274,6 +301,21 @@ export default function Game() {
                             <h1 className="title is-2">Partie en cours</h1>
                             <p className="subtitle is-5">La partie {code} est prête.</p>
                         </div>
+                        {/* adversaire en ligne, ou hors ligne avec le temps qu'il lui reste */}
+                        {opponent && state.state === "en cours" && (
+                            <p
+                                className={`is-size-5 mb-3 ${opponent.online ? "" : "has-text-grey-light"}`}
+                                data-testid="opponent-status"
+                            >
+                                <span className={`tag is-rounded mr-2 ${opponent.online ? "is-success" : "is-light"}`}>&nbsp;</span>
+                                <strong className={opponent.online ? "" : "has-text-grey-light"}>
+                                    {opponent.name ?? "Adversaire"}
+                                </strong>
+                                {opponent.online
+                                    ? " · en ligne"
+                                    : ` · hors ligne, fin de la partie dans ${opponent.secondsLeft} s`}
+                            </p>
+                        )}
                         <div className="notification is-info is-light mt-4">
                             {state.color
                                 ? `Tu joues les ${state.color === "w" ? "blancs" : "noirs"}. `
