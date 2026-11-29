@@ -7,6 +7,28 @@ import { API_BASE_URL } from "../config"
 import { useAuth } from "../auth/AuthContext"
 import { io } from 'socket.io-client'
 
+// affiche un temps en ms sous la forme m:ss
+function formatClock(ms) {
+    const totalSeconds = Math.ceil(Math.max(0, ms) / 1000)
+    const minutes = Math.floor(totalSeconds / 60)
+    const seconds = String(totalSeconds % 60).padStart(2, "0")
+    return `${minutes}:${seconds}`
+}
+
+// une pendule; le temps vient du serveur, le navigateur le fait seulement descendre à l'écran
+function PlayerClock({ label, ms, active }) {
+    const low = ms < 30_000
+    return (
+        <div
+            className={`box p-3 mb-3 has-text-centered ${active ? (low ? "has-background-danger-light" : "has-background-success-light") : ""}`}
+            data-testid={`clock-${label}`}
+        >
+            <p className="is-size-7">{label}</p>
+            <p className={`is-size-3 has-text-weight-bold ${low ? "has-text-danger" : ""}`}>{formatClock(ms)}</p>
+        </div>
+    )
+}
+
 export default function Game() {
     const { code } = useParams()
     const { token, user } = useAuth()
@@ -18,6 +40,7 @@ export default function Game() {
     const [spectatorCount, setSpectatorCount] = useState(0) // nombre de spectateurs actifs
     const versionRef = useRef(null)  // dernière version reçue du serveur
     const pendingRef = useRef(false) // true pendant qu'un coup est envoyé
+    const [now, setNow] = useState(() => Date.now()) // fait avancer l'affichage des pendules
 
     // récupère le game state du serveur et update le game state de l'utilisateur
     const applyServerState = useCallback((nextState) => {
@@ -32,9 +55,11 @@ export default function Game() {
         }
 
         versionRef.current = nextVersion
+        // moment de réception : la pendule qui tourne descend à partir d'ici
+        const stamped = nextState.clock ? { ...nextState, clockReceivedAt: Date.now() } : nextState
         setState((currentState) => {
-            if (!currentState) return nextState
-            return { ...currentState, ...nextState }
+            if (!currentState) return stamped
+            return { ...currentState, ...stamped }
         })
     }, [])
 
@@ -143,6 +168,15 @@ export default function Game() {
     }, [opponentOffline])
 
 
+    // rafraîchit les pendules à l'écran tant que l'une d'elles tourne
+    // (c'est le serveur qui décide de la fin au temps)
+    const clockRunning = state?.state === "en cours" && Boolean(state?.clock?.running)
+    useEffect(() => {
+        if (!clockRunning) return
+        const timer = setInterval(() => setNow(Date.now()), 200)
+        return () => clearInterval(timer)
+    }, [clockRunning])
+
     /* 
     ancien polling, je le garde juste pour etre sur que si qqch plante on a le code encore     
     // un seul poll : plateau, statut de la partie et gagnant
@@ -189,6 +223,12 @@ export default function Game() {
                 message = `Les ${state.winnerColor === "w" ? "blancs" : "noirs"} ont gagné par abandon.`
             } else {
                 message = isWinner ? "Victoire ! Votre adversaire a abandonné la partie." : "La partie a été enregistrée comme un abandon."
+            }
+        } else if (state.endedBy === "timeout") {
+            if (isSpectator) {
+                message = `Les ${state.winnerColor === "w" ? "blancs" : "noirs"} ont gagné au temps.`
+            } else {
+                message = isWinner ? "Victoire ! Le temps de votre adversaire est écoulé." : "Défaite : votre temps est écoulé."
             }
         } else if (state.endedBy === "checkmate") {
             if (isSpectator) {
@@ -290,6 +330,18 @@ export default function Game() {
         id: "main-board",
     }
 
+    // temps affiché : celui envoyé par le serveur, moins le temps passé depuis sa réception
+    function displayedMs(side) {
+        if (!state.clock) return 0
+        const base = side === "w" ? state.clock.white : state.clock.black
+        const running = state.state === "en cours" && state.clock.running === side
+        return running ? base - Math.max(0, now - (state.clockReceivedAt ?? now)) : base
+    }
+    // l'adversaire en haut, soi-même en bas (les blancs en bas pour un spectateur)
+    const bottomSide = state.color === "b" ? "b" : "w"
+    const topSide = bottomSide === "w" ? "b" : "w"
+    const sideLabel = (side) => (side === "w" ? "Blancs" : "Noirs")
+
     const message = isSpectator
     ? `Trait aux ${state.turn === "w" ? "blancs" : "noirs"}`
     : state.turn === state.color ? "À toi de jouer" : "Tour de l'adversaire"
@@ -343,7 +395,16 @@ export default function Game() {
                         </div>
 
                         <div className="columns is-centered">
-                            <div className="column is-one-fifth has-text-right"></div>
+                            <div className="column is-one-fifth has-text-right">
+                                {state.clock && (
+                                    <>
+                                        <PlayerClock label={sideLabel(topSide)} ms={displayedMs(topSide)}
+                                            active={state.state === "en cours" && state.clock.running === topSide} />
+                                        <PlayerClock label={sideLabel(bottomSide)} ms={displayedMs(bottomSide)}
+                                            active={state.state === "en cours" && state.clock.running === bottomSide} />
+                                    </>
+                                )}
+                            </div>
                             <div className="column is-three-fifths has-text-centered">
                                 <Chessboard options={chessboardOptions} />
                             </div>

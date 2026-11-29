@@ -3,6 +3,7 @@
 
 import { pool } from "./db.js"
 import { calculateGameRatings } from "./elo.js"
+import { getClock, turnFromFen, INITIAL_CLOCK_MS } from "../utils/clock.js"
 
 // ---------- Cotes Elo ----------
 // Met à jour users.elo des deux joueurs à la fin d'une partie; winnerId null = nulle.
@@ -61,6 +62,7 @@ export async function getLobbyInfo(code) {
 export async function getDetailsGameByCode(code) {
     const { rows } = await pool.query(`select g.id, g.code, g.creator_id, g.joiner_id, g.state,
             d.pgn, d.fen, d.move_count, d.result,
+            d.white_ms, d.black_ms, d.turn_started_at,
             cu.username as creator_username, ju.username as joiner_username,
             h.winner_id as last_winner_id, h.ended_by as last_ended_by
         from game g
@@ -80,12 +82,19 @@ export async function getDetailsGameByCode(code) {
 
 // ---------- Déroulement de la partie ----------
 
-// sauvegarde le pgn, le fen et le résultat après un coup, et incrémente move_count
+// sauvegarde le pgn, le fen, le résultat et la pendule après un coup, et incrémente move_count
 // move_count sert aussi de numéro de version pour le client
-export async function saveMove(game_id, pgn, fen, result) {
-    await pool.query(`update game_details
-        set pgn = $2, fen = $3, result = $4, move_count = move_count + 1
-        where game_id = $1`, [game_id, pgn, fen, result])
+// clock : { whiteMs, blackMs, turnStartedAt } (turnStartedAt null = pendule arrêtée)
+// moveCount : version lue avant le coup; si elle a changé entre-temps (autre coup, fin au temps),
+// rien n'est enregistré et la fonction retourne false
+export async function saveMove(game_id, pgn, fen, result, clock, moveCount) {
+    const { rowCount } = await pool.query(`update game_details
+        set pgn = $2, fen = $3, result = $4, move_count = move_count + 1,
+            white_ms = $5, black_ms = $6, turn_started_at = $7
+        where game_id = $1 and move_count = $8
+          and exists (select 1 from game where id = $1 and state = 'en cours')`,
+        [game_id, pgn, fen, result, clock.whiteMs, clock.blackMs, clock.turnStartedAt, moveCount])
+    return rowCount === 1
 }
 
 // change l'état de la game ('lobby' | 'en cours' | 'finished')
@@ -94,17 +103,27 @@ export async function setGameState(game_id, state) {
 }
 
 // démarre la partie : seul le créateur peut le faire, avec un adversaire, à partir du salon
+// la pendule des blancs commence à tourner (5 minutes chacun)
 // retourne undefined si une de ces conditions n'est pas respectée
-export async function startGame(code, creatorId) {
+export async function startGame(code, creatorId, now = Date.now()) {
     const { rows } = await pool.query(
-        `update game
-         set state = 'en cours'
-         where code = $1
-           and creator_id = $2
-           and joiner_id is not null
-           and state = 'lobby'
-         returning id, creator_id, joiner_id, code, state`,
-        [code, creatorId]
+        `with g as (
+            update game
+            set state = 'en cours'
+            where code = $1
+              and creator_id = $2
+              and joiner_id is not null
+              and state = 'lobby'
+            returning id, creator_id, joiner_id, code, state
+         ), d as (
+            update game_details
+            set white_ms = $4, black_ms = $4, turn_started_at = $3
+            where game_id in (select id from g)
+            returning game_id, fen, white_ms, black_ms, turn_started_at
+         )
+         select g.*, d.fen, d.white_ms, d.black_ms, d.turn_started_at
+         from g join d on d.game_id = g.id`,
+        [code, creatorId, now, INITIAL_CLOCK_MS]
     )
     return rows[0]
 }
@@ -130,9 +149,86 @@ export async function findActiveGame(playerId) {
 // les comptes à rebours sont en mémoire : ils sont perdus si le serveur redémarre
 export async function findOngoingGames() {
     const { rows } = await pool.query(
-        "select id, code, creator_id, joiner_id from game where state = 'en cours'"
+        `select g.id, g.code, g.creator_id, g.joiner_id, g.state,
+                d.fen, d.white_ms, d.black_ms, d.turn_started_at
+         from game g
+         join game_details d on d.game_id = g.id
+         where g.state = 'en cours'`
     )
     return rows
+}
+
+// ---------- Pendule ----------
+// ajoute les colonnes de la pendule à une base créée avant cette fonctionnalité
+// (db.sql n'est exécuté qu'à la création du volume PostgreSQL)
+export async function ensureClockColumns() {
+    await pool.query(`alter table game_details
+        add column if not exists white_ms integer not null default ${INITIAL_CLOCK_MS},
+        add column if not exists black_ms integer not null default ${INITIAL_CLOCK_MS},
+        add column if not exists turn_started_at bigint`)
+}
+
+// fin de partie au temps : le joueur qui a le trait a épuisé ses 5 minutes et perd
+// retourne { game, winnerId } si réussi, sinon { error, status, remainingMs? }
+export async function timeoutGame(code, now = Date.now()) {
+    const client = await pool.connect()
+    try {
+        await client.query("begin")
+        // for update : verrouille la partie ET son plateau, un coup simultané attend la fin de la transaction
+        const { rows } = await client.query(
+            `select g.id, g.creator_id, g.joiner_id, g.state,
+                    d.fen, d.white_ms, d.black_ms, d.turn_started_at
+             from game g
+             join game_details d on d.game_id = g.id
+             where g.code = $1
+             for update`,
+            [code]
+        )
+        const game = rows[0]
+        if (!game) {
+            await client.query("rollback")
+            return { error: "Partie introuvable", status: 404 }
+        }
+        if (game.state !== "en cours") {
+            await client.query("rollback")
+            return { error: "Partie non active", status: 409 }
+        }
+
+        // le temps est recalculé ici : un coup joué juste avant a pu remettre la pendule à jour
+        const clock = getClock(game, now)
+        const loserColor = turnFromFen(game.fen)
+        const remainingMs = loserColor === "w" ? clock.white : clock.black
+        if (remainingMs > 0) {
+            await client.query("rollback")
+            return { error: "Le temps n'est pas écoulé", status: 409, remainingMs }
+        }
+
+        const loserId = loserColor === "w" ? game.creator_id : game.joiner_id
+        const winnerId = loserColor === "w" ? game.joiner_id : game.creator_id
+        await client.query(
+            `insert into history_games
+                (game_id, player1_id, player2_id, winner_id, result, ended_by)
+             values ($1, $2, $3, $4, 'Victoire', 'timeout')`,
+            [game.id, game.creator_id, game.joiner_id, winnerId]
+        )
+        await client.query("update game set state = 'finished' where id = $1", [game.id])
+        // arrête la pendule; move_count + 1 : nouvelle version, et un coup en attente sera refusé
+        await client.query(
+            `update game_details
+             set white_ms = $2, black_ms = $3, turn_started_at = null,
+                 result = $4, move_count = move_count + 1
+             where game_id = $1`,
+            [game.id, clock.white, clock.black, loserColor === "w" ? "black" : "white"]
+        )
+        await updateEloForGame(client, game.creator_id, game.joiner_id, winnerId)
+        await client.query("commit")
+        return { game: { id: game.id, loserId, winnerId }, winnerId }
+    } catch (error) {
+        await client.query("rollback")
+        throw error
+    } finally {
+        client.release()
+    }
 }
 
 // ---------- Fin de partie et historique ----------

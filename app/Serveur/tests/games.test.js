@@ -28,7 +28,7 @@ const repo = createMocks(mock, {
     createGame: async () => {},
     findGameByCode: async (code) => ({ id: 10, code, creator_id: WHITE_ID }),
     getDetailsGameByCode: async () => makeGame(),
-    saveMove: async () => {},
+    saveMove: async () => true,
     setGameState: async () => {},
     startGame: async () => null,
     forfeitGame: async () => ({ winnerId: BLACK_ID }),
@@ -44,7 +44,13 @@ mock.module(serverModule("repository/repository.js"), { namedExports: { ...repo,
 // faux socket.io : on vérifie seulement ce qui est envoyé à la salle de la partie
 const emit = mock.fn()
 const io = { to: mock.fn(() => ({ emit })) }
-mock.module(serverModule("realtime.js"), { namedExports: { getIO: () => io, watchGame: () => {} } })
+// fausse pendule : on vérifie seulement quand elle est lancée, arrêtée ou déclarée écoulée
+const realtime = {
+    scheduleClock: mock.fn(),
+    stopClock: mock.fn(),
+    endByTimeout: mock.fn(async () => ({}))
+}
+mock.module(serverModule("realtime.js"), { namedExports: { getIO: () => io, watchGame: () => {}, ...realtime } })
 
 const { default: gamesRouter } = await import("../routes/games.js")
 
@@ -57,6 +63,7 @@ beforeEach(() => {
     pool.query.mock.resetCalls()
     emit.mock.resetCalls()
     io.to.mock.resetCalls()
+    for (const fn of Object.values(realtime)) fn.mock.resetCalls()
 })
 afterEach(() => mock.restoreAll())
 
@@ -140,6 +147,8 @@ describe("POST /games/:code/start", () => {
         assert.equal(res.status, 200)
         assert.equal(res.body.game.state, "en cours")
         assert.deepEqual(repo.startGame.mock.calls[0].arguments, ["123456", WHITE_ID])
+        // la pendule des blancs est lancée
+        assert.equal(realtime.scheduleClock.mock.callCount(), 1)
     })
 })
 
@@ -383,5 +392,78 @@ describe("POST /games/:code/move", () => {
         assert.deepEqual(repo.setGameState.mock.calls[0].arguments, [10, "finished"])
         assert.deepEqual(repo.createGameResult.mock.calls[0].arguments,
             ["Victoire", "checkmate", BLACK_ID, WHITE_ID, BLACK_ID, 10])
+    })
+})
+
+describe("pendule (5 minutes par joueur)", () => {
+    function move(userId, body) {
+        return api.request("POST", "/games/123456/move", { token: tokenFor(userId), body })
+    }
+
+    it("l'état envoyé contient le temps restant, calculé par le serveur", async () => {
+        repo.getDetailsGameByCode.mock.mockImplementation(async () =>
+            makeGame({ white_ms: 300_000, black_ms: 200_000, turn_started_at: Date.now() - 10_000 }))
+
+        const res = await api.request("GET", "/games/details/123456")
+
+        assert.equal(res.body.clock.running, "w")
+        // environ 10 s de moins pour les blancs; les noirs ne bougent pas
+        assert.ok(res.body.clock.white <= 290_000 && res.body.clock.white > 285_000)
+        assert.equal(res.body.clock.black, 200_000)
+    })
+
+    it("un coup retire le temps écoulé au joueur et lance la pendule de l'adversaire", async () => {
+        repo.getDetailsGameByCode.mock.mockImplementation(async () =>
+            makeGame({ white_ms: 300_000, black_ms: 300_000, turn_started_at: Date.now() - 20_000 }))
+
+        const res = await move(WHITE_ID, { from: "e2", to: "e4" })
+
+        assert.equal(res.status, 200)
+        const [, , , , clock, moveCount] = repo.saveMove.mock.calls[0].arguments
+        assert.ok(clock.whiteMs <= 280_000 && clock.whiteMs > 275_000)
+        assert.equal(clock.blackMs, 300_000)
+        assert.ok(clock.turnStartedAt > 0)
+        assert.equal(moveCount, 0)
+        assert.equal(res.body.clock.running, "b")
+        assert.equal(realtime.scheduleClock.mock.callCount(), 1)
+    })
+
+    it("refuse le coup si le temps du joueur est écoulé et termine la partie au temps", async () => {
+        repo.getDetailsGameByCode.mock.mockImplementation(async () =>
+            makeGame({ white_ms: 5_000, black_ms: 300_000, turn_started_at: Date.now() - 6_000 }))
+
+        const res = await move(WHITE_ID, { from: "e2", to: "e4" })
+
+        assert.equal(res.status, 409)
+        assert.equal(res.body.error, "Temps écoulé")
+        assert.equal(repo.saveMove.mock.callCount(), 0)
+        assert.deepEqual(realtime.endByTimeout.mock.calls[0].arguments, [10, "123456"])
+    })
+
+    it("refuse un coup joué sur une position périmée", async () => {
+        repo.saveMove.mock.mockImplementation(async () => false)
+
+        const res = await move(WHITE_ID, { from: "e2", to: "e4" })
+
+        assert.equal(res.status, 409)
+        assert.equal(emit.mock.callCount(), 0)
+    })
+
+    it("arrête la pendule à l'échec et mat", async () => {
+        repo.getDetailsGameByCode.mock.mockImplementation(async () =>
+            makeGame({
+                pgn: "1. f3 e5 2. g4",
+                fen: "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2",
+                move_count: 3,
+                turn_started_at: Date.now()
+            }))
+
+        const res = await move(BLACK_ID, { from: "d8", to: "h4" })
+
+        assert.equal(res.status, 200)
+        assert.equal(repo.saveMove.mock.calls[0].arguments[4].turnStartedAt, null)
+        assert.equal(res.body.clock.running, null)
+        assert.equal(realtime.stopClock.mock.callCount(), 1)
+        assert.equal(realtime.scheduleClock.mock.callCount(), 0)
     })
 })

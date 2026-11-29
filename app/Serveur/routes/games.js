@@ -5,7 +5,8 @@ import { checkAuth } from '../middlewares/checkAuth.js';
 import { optionalAuth } from '../middlewares/optionalAuth.js';
 import { toState, getColor } from '../utils/gameState.js';
 import { Chess } from 'chess.js'
-import { getIO, watchGame } from '../realtime.js';
+import { getIO, watchGame, scheduleClock, stopClock, endByTimeout } from '../realtime.js';
+import { getClock, remainingFor } from '../utils/clock.js';
 import { clearGame } from '../presence.js';
 
 // router regroupe toutes les routes de ce fichier
@@ -74,6 +75,8 @@ router.post('/:code/start', checkAuth, async (req, res) => {
     }
     // lance les 60 s : un joueur qui n'ouvre pas la partie est considéré comme déconnecté
     watchGame(game);
+    // la pendule des blancs commence à tourner
+    scheduleClock(game);
     // renvoie la partie démarrée
     return res.json({ game });
   } catch (error) {
@@ -99,8 +102,9 @@ router.post('/:code/forfeit', checkAuth, async (req, res) => {
     delete sharedState.color
     // prévient en direct les joueurs et les spectateurs
     getIO().to(`game:${game.id}`).emit("game:state", sharedState)
-    // partie finie : on arrête les comptes à rebours
+    // partie finie : on arrête les comptes à rebours et la pendule
     clearGame(game.id)
+    stopClock(game.id)
 
     // réponse au joueur qui a abandonné
     return res.json(result);
@@ -253,6 +257,16 @@ router.post('/:code/move', checkAuth, async (req, res) => {
     if (game.pgn) chess.loadPgn(game.pgn)
     if (chess.turn() !== color) return res.status(409).json({ error: "Ce n'est pas ton tour" })
 
+    // pendule : le serveur mesure le temps, l'heure du navigateur n'est jamais utilisée
+    const now = Date.now()
+    const clock = getClock(game, now)
+    const remaining = remainingFor(clock, color)
+    if (remaining <= 0) {
+      // temps écoulé : le coup est refusé et le joueur perd au temps
+      await endByTimeout(game.id, code)
+      return res.status(409).json({ error: 'Temps écoulé' })
+    }
+
     // 3. joue le coup (un pion promu devient une dame par défaut)
     // chess.js lance une erreur si le coup est illégal
     try {
@@ -268,8 +282,16 @@ router.post('/:code/move', checkAuth, async (req, res) => {
       result = chess.isCheckmate() ? (color === 'w' ? 'white' : 'black') : 'draw'
     }
 
-    // 5. sauvegarde le nouveau plateau
-    await repository.saveMove(game.id, chess.pgn(), chess.fen(), result)
+    // 5. sauvegarde le nouveau plateau et la pendule
+    // le temps du joueur est figé; celui de l'adversaire tourne à partir de maintenant (sauf fin de partie)
+    const newClock = {
+      whiteMs: color === 'w' ? remaining : clock.white,
+      blackMs: color === 'b' ? remaining : clock.black,
+      turnStartedAt: result ? null : now,
+    }
+    // refusé si la partie a changé depuis notre lecture (autre coup, fin au temps ou abandon)
+    const saved = await repository.saveMove(game.id, chess.pgn(), chess.fen(), result, newClock, game.move_count)
+    if (!saved) return res.status(409).json({ error: 'La partie a changé, coup refusé' })
 
     // 6. fin de partie : gagnant et raison
     // si la partie est finie, on l'enregistre dans history_games
@@ -302,6 +324,9 @@ router.post('/:code/move', checkAuth, async (req, res) => {
       fen: chess.fen(),
       result,
       move_count: game.move_count + 1,
+      white_ms: newClock.whiteMs,
+      black_ms: newClock.blackMs,
+      turn_started_at: newClock.turnStartedAt,
       state: result ? 'finished' : game.state,
       last_winner_id: winnerId,
       last_ended_by: endedBy,
@@ -315,8 +340,14 @@ router.post('/:code/move', checkAuth, async (req, res) => {
     // envoye le state à socket.io
     getIO().to(`game:${game.id}`)
       .emit("game:state", sharedState)
-    // partie finie : on arrête les comptes à rebours
-    if (result) clearGame(game.id)
+    // partie finie : on arrête les comptes à rebours et la pendule;
+    // sinon, la pendule de l'adversaire est relancée
+    if (result) {
+      clearGame(game.id)
+      stopClock(game.id)
+    } else {
+      scheduleClock(updated)
+    }
     // 8. réponse au joueur qui a fait le coup
     res.json({ changed: true, ...playerState})
   } catch (err) {

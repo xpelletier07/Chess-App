@@ -3,6 +3,7 @@ import * as repository from './repository/repository.js'
 import jwt from "jsonwebtoken"
 import { getColor, toState } from "./utils/gameState.js";
 import * as presence from "./presence.js";
+import { getClock, remainingFor } from "./utils/clock.js";
 
 // initialise le serveur socket.io mais reste null tant que pas appellé
 let io = null
@@ -206,11 +207,64 @@ async function handlePlayerLeft(gameId, code, userId) {
     }
 }
 
-// au démarrage du serveur, relance les comptes à rebours (avec 15 s de plus)
+// au démarrage du serveur, relance les comptes à rebours (avec 15 s de plus) et les pendules
 export async function resumeCountdowns() {
     const games = await repository.findOngoingGames()
     for (const game of games) {
         watchGame(game, presence.RECONNECT_WINDOW_MS + 15_000)
+        scheduleClock(game)
+    }
+}
+
+// ---------- Pendule ----------
+// un seul minuteur par partie, pour le joueur qui a le trait : gameId -> timeout
+// il est en mémoire, mais le temps lui-même est en base : resumeCountdowns le recrée au démarrage
+const clocks = new Map()
+
+// arrête le minuteur de la partie (partie finie ou nouveau coup)
+export function stopClock(gameId) {
+    clearTimeout(clocks.get(Number(gameId)))
+    clocks.delete(Number(gameId))
+}
+
+// déclenche la fin au temps dans ms millisecondes
+function armClock(gameId, code, ms) {
+    stopClock(gameId)
+    // + 50 ms : le temps est sûrement écoulé quand le minuteur se déclenche
+    clocks.set(Number(gameId), setTimeout(() => {
+        clocks.delete(Number(gameId))
+        endByTimeout(gameId, code)
+    }, Math.max(0, ms) + 50))
+}
+
+// (re)lance le minuteur du joueur qui a le trait, d'après le temps enregistré
+export function scheduleClock(game) {
+    const clock = getClock(game)
+    if (!clock.running) return stopClock(game.id)
+    armClock(game.id, game.code, remainingFor(clock, clock.running))
+}
+
+// le temps du joueur qui a le trait est écoulé : il perd la partie
+// la base décide (transaction) : sans effet si un coup ou un abandon est arrivé juste avant
+export async function endByTimeout(gameId, code) {
+    try {
+        const result = await repository.timeoutGame(code)
+        if (result.error) {
+            // déclenché trop tôt (horloges légèrement décalées) : on réessaie plus tard
+            if (result.remainingMs > 0) {
+                const game = await repository.getDetailsGameByCode(code)
+                if (game) scheduleClock(game)
+            }
+            return result
+        }
+        console.log(`Partie ${code} terminée au temps`)
+        await broadcastGameState(code)
+        return result
+    } catch (error) {
+        console.error("Erreur lors de la fin de partie au temps", error)
+        // nouvel essai, par exemple si la base de données était indisponible
+        armClock(gameId, code, 5000)
+        return { error: "Erreur serveur", status: 500 }
     }
 }
 
@@ -218,7 +272,10 @@ export async function resumeCountdowns() {
 async function broadcastGameState(code) {
     const game = await repository.getDetailsGameByCode(code)
     if (!game) return
-    if (game.state === "finished") presence.clearGame(game.id)
+    if (game.state === "finished") {
+        presence.clearGame(game.id)
+        stopClock(game.id)
+    }
     const sharedState = toState(game, null)
     // chaque client garde sa propre couleur
     delete sharedState.color

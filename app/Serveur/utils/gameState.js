@@ -1,4 +1,5 @@
 import { Chess } from 'chess.js'
+import { getClock } from './clock.js'
 
 export function getColor(game, userId) {
     if (userId == null) return null // spectateur non connecté
@@ -26,6 +27,8 @@ export function toState(game, userId) {
         color: getColor(game, userId),
         history: moves.map((m) => m.san),
         lastMove: last ? { from: last.from, to: last.to } : null,
-        version: game.move_count
+        version: game.move_count,
+        // temps restant (ms) de chaque joueur au moment de l'envoi; le navigateur ne fait que l'afficher
+        clock: getClock(game)
     }
 }

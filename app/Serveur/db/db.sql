@@ -53,3 +53,10 @@ create table if not exists history_games (
 
 -- Lien Historique -> Game du diagramme (idGame); ajouté aussi aux bases existantes.
 alter table history_games add column if not exists game_id int references game(id);
+
+
+-- Pendule : temps restant de chaque joueur (5 min = 300000 ms) et début du tour en cours (ms depuis 1970).
+-- Gardé en base pour que le temps survive à un redémarrage du serveur.
+alter table game_details add column if not exists white_ms integer not null default 300000;
+alter table game_details add column if not exists black_ms integer not null default 300000;
+alter table game_details add column if not exists turn_started_at bigint;

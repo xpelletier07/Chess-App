@@ -34,16 +34,17 @@ function makeGame() {
 // faux dépôt : aucune requête n'atteint PostgreSQL
 const repo = createMocks(mock, {
     getDetailsGameByCode: async () => makeGame(),
-    saveMove: async () => {},
+    saveMove: async () => true,
     setGameState: async () => {},
     createGameResult: async () => ({}),
     forfeitGame: async () => ({ error: "test" }),
     findActiveGame: async () => null,
-    findOngoingGames: async () => []
+    findOngoingGames: async () => [],
+    timeoutGame: async () => ({ winnerId: BLACK_ID })
 })
 mock.module(serverModule("repository/repository.js"), { namedExports: { ...repo, pool: {} } })
 
-const { attachRealtime } = await import("../realtime.js")
+const { attachRealtime, scheduleClock, stopClock } = await import("../realtime.js")
 const { default: gamesRouter } = await import("../routes/games.js")
 const presence = await import("../presence.js")
 
@@ -72,6 +73,7 @@ afterEach(async () => {
     // laisse le serveur traiter les déconnexions, puis arrête les comptes à rebours
     await new Promise((resolve) => setTimeout(resolve, 50))
     presence.clearGame(GAME_ID)
+    stopClock(GAME_ID)
 })
 
 // connecte un client (userId null = invité) et le fait entrer dans la partie
@@ -156,5 +158,28 @@ describe("temps réel (socket.io)", () => {
         assert.equal(status.online, false)
         // le compte à rebours de reconnexion (60 s) a commencé
         assert.ok(status.secondsLeft > 0 && status.secondsLeft <= 60)
+    })
+
+    it("un joueur qui épuise son temps perd, et tout le monde le voit", async () => {
+        const { client: white } = await joinAs(WHITE_ID)
+        const { client: spectator } = await joinAs(SPECTATOR_ID)
+        // après la fin au temps, la base renvoie la partie terminée
+        repo.getDetailsGameByCode.mock.mockImplementation(async () => ({
+            ...makeGame(), state: "finished", result: "black", white_ms: 0,
+            last_winner_id: BLACK_ID, last_ended_by: "timeout"
+        }))
+        const forWhite = waitFor(white, "game:state", (s) => s.state === "finished")
+        const forSpectator = waitFor(spectator, "game:state", (s) => s.state === "finished")
+
+        // il reste 100 ms aux blancs : le minuteur du serveur termine la partie
+        scheduleClock({ ...makeGame(), white_ms: 100, turn_started_at: Date.now() })
+
+        const state = await forWhite
+        await forSpectator
+        assert.deepEqual(repo.timeoutGame.mock.calls[0].arguments, [CODE])
+        assert.equal(state.endedBy, "timeout")
+        assert.equal(state.winnerColor, "b")
+        assert.equal(state.clock.white, 0)
+        assert.equal(state.clock.running, null)
     })
 })
