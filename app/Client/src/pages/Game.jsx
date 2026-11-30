@@ -3,7 +3,7 @@ import { Link, useParams } from "react-router-dom"
 import { Chess } from "chess.js"
 import { Chessboard } from "react-chessboard"
 import Forfeit from "../components/forfeit.jsx"
-import { API_BASE_URL } from "../config"
+import { API_BASE_URL, SERVER_URL } from "../config"
 import { useAuth } from "../auth/AuthContext"
 import { io } from 'socket.io-client'
 
@@ -91,7 +91,7 @@ export default function Game() {
         loadInitialState()
 
         // crée la connection websocket
-        const socket = io(API_BASE_URL, {
+        const socket = io(SERVER_URL, {
             // si token, on l'envoie pour que le serveur puisse vérifier l'authentification
             auth: token ? { token } : {},
             autoConnect: false

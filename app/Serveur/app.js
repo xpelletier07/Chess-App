@@ -18,7 +18,7 @@ app.use(express.json());
 app.use(express.static("public"));
 
 // importation des routes
-app.use(apiRouter)
+app.use("/api", apiRouter);
 
 let game = new chess.Chess(); // À changer pour la bd
 

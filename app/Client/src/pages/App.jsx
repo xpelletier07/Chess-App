@@ -1,7 +1,7 @@
 // Page d'accueil : rejoindre ou créer une partie, et voir les parties en direct
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../auth/AuthContext";
-import { API_BASE_URL } from '../config'
+import { API_BASE_URL, SERVER_URL } from '../config'
 import { useState, useEffect} from "react";
 import { io } from "socket.io-client";
 
@@ -50,7 +50,7 @@ function App() {
     // devient false si on quitte la page avant la réponse
     let active = true
     // ce socket sert seulement à poser la question, puis il est fermé
-    const socket = io(API_BASE_URL, { auth: { token } })
+    const socket = io(SERVER_URL, { auth: { token } })
     // la question est posée dès que la connexion est établie
     socket.on('connect', () => {
       // le serveur répond avec la partie en cours du joueur, ou null
