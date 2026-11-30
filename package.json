@@ -6,7 +6,7 @@
     "app/Serveur"
   ],
   "scripts": {
-    "test": "npm run build --workspace=client && npm test --workspace=serveur"
+    "test": "npm run build --workspace=app/Client && npm test --workspace=app/Serveur"
   },
   "dependencies": {
     "chess.js": "^1.4.0",

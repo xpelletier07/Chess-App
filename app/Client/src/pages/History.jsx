@@ -20,6 +20,9 @@ function getResultLabel(game) {
   if (game.ended_by === 'forfeit' && game.player_outcome) {
     return `${game.player_outcome} · Abandon`
   }
+  if (game.ended_by === 'timeout' && game.player_outcome) {
+    return `${game.player_outcome} · Temps écoulé`
+  }
 
   return game.player_outcome || game.result
 }

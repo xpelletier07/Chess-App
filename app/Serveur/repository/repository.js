@@ -16,7 +16,12 @@ export {
     changeGameState,
     findHistoryGames,
     createGameResult,
-    getLobbyInfo
+    getLobbyInfo,
+    findActiveGame,
+    findOngoingGames,
+    timeoutGame,
+    ensureClockColumns,
+    getAllGames
 } from "./gameRepository.js"
 // Le classement et les résultats partagent le dépôt des données associées aux parties.
 export { finishGame, getLeaderboard } from "./rankingRepository.js";

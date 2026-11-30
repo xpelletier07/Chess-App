@@ -6,7 +6,7 @@ services:
     ports:
       - "5173:5173"
     environment:
-      VITE_API_URL: http://localhost:3000
+      VITE_API_URL: http://localhost:3000/api
     volumes:
       - ./app/Client:/app
       - /app/node_modules
@@ -27,7 +27,7 @@ services:
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       # L'URL de callback doit correspondre à celle déclarée dans GitHub.
-      GITHUB_CALLBACK_URL: ${GITHUB_CALLBACK_URL:-http://localhost:3000/auth/github/callback}
+      GITHUB_CALLBACK_URL: ${GITHUB_CALLBACK_URL:-http://localhost:3000/api/auth/github/callback}
       CLIENT_URL: ${CLIENT_URL:-http://localhost:5173}
     volumes:
       - ./app/Serveur:/app
