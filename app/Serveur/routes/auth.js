@@ -26,7 +26,7 @@ function clearGithubStateCookie(res) {
     const secure = process.env.NODE_ENV === "production" ? "; Secure" : ""
     res.setHeader(
         "Set-Cookie",
-        `${GITHUB_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/auth/github/callback; Max-Age=0${secure}`
+        `${GITHUB_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/api/auth/github/callback; Max-Age=0${secure}`
     )
 }
 
@@ -147,7 +147,7 @@ router.get("/github", (req, res) => {
     const secure = process.env.NODE_ENV === "production" ? "; Secure" : ""
     res.setHeader(
         "Set-Cookie",
-        `${GITHUB_STATE_COOKIE}=${state}; HttpOnly; SameSite=Lax; Path=/auth/github/callback; Max-Age=600${secure}`
+        `${GITHUB_STATE_COOKIE}=${state}; HttpOnly; SameSite=Lax; Path=/api/auth/github/callback; Max-Age=600${secure}`
     )
 
     // Aucun scope n'est demandé : l'identifiant et le nom publics suffisent à créer le compte.
@@ -155,7 +155,7 @@ router.get("/github", (req, res) => {
     authorizationUrl.searchParams.set("client_id", GITHUB_CLIENT_ID)
     authorizationUrl.searchParams.set(
         "redirect_uri",
-        process.env.GITHUB_CALLBACK_URL || "http://localhost:3000/auth/github/callback"
+        process.env.GITHUB_CALLBACK_URL || "http://localhost:3000/api/auth/github/callback"
     )
     authorizationUrl.searchParams.set("state", state)
     res.redirect(authorizationUrl.href)
@@ -191,7 +191,7 @@ router.get("/github/callback", async (req, res) => {
                 client_secret: process.env.GITHUB_CLIENT_SECRET,
                 code,
                 redirect_uri: process.env.GITHUB_CALLBACK_URL ||
-                    "http://localhost:3000/auth/github/callback"
+                    "http://localhost:3000/api/auth/github/callback"
             })
         })
         const tokenData = await tokenResponse.json()
