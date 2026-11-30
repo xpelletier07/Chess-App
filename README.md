@@ -1,5 +1,9 @@
 # Chess-App
 
+## Lien vers la jeu déployé
+
+[echec-et-app.northcentralus.cloudapp.azure.com](https://echec-et-app.northcentralus.cloudapp.azure.com/)
+
 ## Démarrer avec les images publiées
 
 Cette méthode est destinée à l'installation sans le code source. Elle nécessite uniquement Docker Desktop avec Docker Compose v2 et un accès Internet.
@@ -49,7 +53,7 @@ Les routes d'authentification sont `POST /auth/signup`, `POST /auth/login` et `P
 
 ## Comptes de démo
 
-| Nom d'utilisateur | Courriel | Mot de passe |
-| ----------------- | ---------| ------------ |
-| Joueur1 | joueur1@chessapp.com | chessapp1 |
-| Joueur2 | joueur2@chessapp.com | chessapp2 |
+| Nom d'utilisateur | Courriel             | Mot de passe |
+| ----------------- | -------------------- | ------------ |
+| Joueur1           | joueur1@chessapp.com | chessapp1    |
+| Joueur2           | joueur2@chessapp.com | chessapp2    |
